@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="AiPlayground/AiPlayground.csproj" />
+  <Project Path="AiSupport.Api/AiSupport.Api.csproj" />
+</Solution>
