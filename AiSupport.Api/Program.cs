@@ -11,8 +11,8 @@ builder.Services.ConfigureHttpJsonOptions(o =>
     o.SerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 
 builder.Services.AddSingleton<OrderService>();
+builder.Services.AddSingleton<ConversationStore>();
 
-// ---------- IChatClient: провайдер выбирается конфигом ----------
 builder.Services.AddChatClient(sp =>
 {
     var ai = sp.GetRequiredService<IConfiguration>().GetSection("AI");
@@ -31,16 +31,19 @@ builder.Services.AddChatClient(sp =>
         var p => throw new InvalidOperationException($"Неизвестный AI-провайдер: {p}")
     };
 })
-.UseFunctionInvocation();
+.UseFunctionInvocation()
+.UseLogging();   // стоит после FunctionInvocation, значит логирует каждый вызов модели
 
 var app = builder.Build();
+
+var modelTimeout = TimeSpan.FromSeconds(60);
 
 // ---------- POST /api/tickets/classify ----------
 app.MapPost("/api/tickets/classify", async (
     ClassifyRequest request, IChatClient chat, CancellationToken ct) =>
 {
-    if (string.IsNullOrWhiteSpace(request.Text))
-        return Results.BadRequest("Текст обращения пустой");
+    if (string.IsNullOrWhiteSpace(request.Text) || request.Text.Length > 2000)
+        return Results.BadRequest("Текст обращения пустой или слишком длинный");
 
     List<ChatMessage> messages =
     [
@@ -48,38 +51,102 @@ app.MapPost("/api/tickets/classify", async (
         new(ChatRole.User, request.Text)
     ];
 
-    var response = await chat.GetResponseAsync<TicketInfo>(messages, cancellationToken: ct);
-    return Results.Ok(response.Result);
+    using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+    cts.CancelAfter(modelTimeout);
+
+    try
+    {
+        var response = await chat.GetResponseAsync<TicketInfo>(messages, cancellationToken: cts.Token);
+        return Results.Ok(response.Result);
+    }
+    catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+    {
+        return Results.StatusCode(StatusCodes.Status504GatewayTimeout);
+    }
 });
 
 // ---------- POST /api/chat ----------
 app.MapPost("/api/chat", async (
-    ChatRequest request, IChatClient chat, OrderService orders, CancellationToken ct) =>
+    ChatRequest request, IChatClient chat, OrderService orders,
+    ConversationStore store, CancellationToken ct) =>
 {
-    List<ChatMessage> messages = [new(ChatRole.System, Prompts.Chat)];
+    if (string.IsNullOrWhiteSpace(request.Text) || request.Text.Length > 2000)
+        return Results.BadRequest("Сообщение пустое или слишком длинное");
 
-    foreach (var m in request.Messages)
+    var conv = store.GetOrCreate(request.ConversationId);
+
+    await conv.Lock.WaitAsync(ct);   // один диалог обрабатывается одним запросом за раз
+    try
     {
-        // Клиенту разрешены только user/assistant: system-сообщение подделать нельзя
-        ChatRole? role = m.Role switch
+        conv.Pending = null;         // новое сообщение отменяет неподтверждённый запрос
+        conv.Messages.Add(new(ChatRole.User, request.Text));
+
+        var tools = new OrderTools(orders, conv);
+        var options = new ChatOptions
         {
-            "user" => ChatRole.User,
-            "assistant" => ChatRole.Assistant,
-            _ => null
+            Tools =
+            [
+                AIFunctionFactory.Create(tools.GetOrderStatus, name: "GetOrderStatus"),
+                AIFunctionFactory.Create(tools.RequestOrderCancellation, name: "RequestOrderCancellation")
+            ]
         };
-        if (role is null)
-            return Results.BadRequest($"Недопустимая роль: {m.Role}");
 
-        messages.Add(new(role.Value, m.Text));
+        List<ChatMessage> messages = [new(ChatRole.System, Prompts.Chat), .. conv.Messages];
+
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        cts.CancelAfter(modelTimeout);
+
+        try
+        {
+            var response = await chat.GetResponseAsync(messages, options, cts.Token);
+
+            conv.Messages.AddRange(response.Messages);   // включая вызовы инструментов
+            conv.Trim();
+
+            return Results.Ok(new ChatReply(conv.Id, response.Text, conv.Pending));
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            conv.Messages.RemoveAt(conv.Messages.Count - 1);   // убираем вопрос без ответа
+            return Results.StatusCode(StatusCodes.Status504GatewayTimeout);
+        }
     }
-
-    var options = new ChatOptions
+    finally
     {
-        Tools = [AIFunctionFactory.Create(orders.GetOrderStatus, name: "GetOrderStatus")]
-    };
+        conv.Lock.Release();
+    }
+});
 
-    var response = await chat.GetResponseAsync(messages, options, ct);
-    return Results.Ok(new { reply = response.Text });
+// ---------- POST /api/chat/{id}/confirm ----------
+// Модель в этом endpoint'е не участвует вообще
+app.MapPost("/api/chat/{conversationId}/confirm", async (
+    string conversationId, ConfirmRequest request,
+    ConversationStore store, OrderService orders, CancellationToken ct) =>
+{
+    var conv = store.Find(conversationId);
+    if (conv is null) return Results.NotFound();
+
+    await conv.Lock.WaitAsync(ct);
+    try
+    {
+        if (conv.Pending is not { } pending)
+            return Results.Conflict("Нет действия, ожидающего подтверждения");
+
+        conv.Pending = null;
+
+        var result = request.Approve
+            ? orders.Cancel(pending.OrderId)
+            : "Клиент отказался от отмены заказа.";
+
+        // записываем в историю, чтобы модель знала, чем всё закончилось
+        conv.Messages.Add(new(ChatRole.Assistant, result));
+
+        return Results.Ok(new { result });
+    }
+    finally
+    {
+        conv.Lock.Release();
+    }
 });
 
 app.Run();
