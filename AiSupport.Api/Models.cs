@@ -9,3 +9,5 @@ public record ChatRequest(string? ConversationId, string Text);
 public record PendingAction(string Type, int OrderId);
 public record ChatReply(string ConversationId, string Reply, PendingAction? PendingAction);
 public record ConfirmRequest(bool Approve);
+
+public record AddDocRequest(string Source, string Text);

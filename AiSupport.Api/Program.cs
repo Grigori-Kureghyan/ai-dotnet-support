@@ -4,6 +4,7 @@ using AiSupport.Api;
 using Microsoft.Extensions.AI;
 using OllamaSharp;
 using OpenAI;
+using Npgsql;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -33,6 +34,18 @@ builder.Services.AddChatClient(sp =>
 })
 .UseFunctionInvocation()
 .UseLogging();   // стоит после FunctionInvocation, значит логирует каждый вызов модели
+
+// ---------- RAG: PostgreSQL + pgvector + эмбеддинги ----------
+var dsBuilder = new NpgsqlDataSourceBuilder(builder.Configuration.GetConnectionString("Rag"));
+dsBuilder.UseVector();
+builder.Services.AddSingleton(dsBuilder.Build());
+
+builder.Services.AddEmbeddingGenerator<string, Embedding<float>>(sp =>
+    new OllamaApiClient(
+        new Uri(builder.Configuration["AI:Ollama:Endpoint"]!),
+        builder.Configuration["AI:Embeddings:Model"]!));
+
+builder.Services.AddSingleton<RagStore>();
 
 var app = builder.Build();
 
@@ -147,6 +160,27 @@ app.MapPost("/api/chat/{conversationId}/confirm", async (
     {
         conv.Lock.Release();
     }
+});
+
+// ---------- POST /api/docs ----------
+app.MapPost("/api/docs", async (AddDocRequest request, RagStore rag, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(request.Source) ||
+        string.IsNullOrWhiteSpace(request.Text) ||
+        request.Text.Length > 100_000)
+        return Results.BadRequest("Источник или текст пустой, либо текст слишком длинный");
+
+    var count = await rag.AddDocumentAsync(request.Source, request.Text, ct);
+    return Results.Ok(new { chunks = count });
+});
+
+// ---------- GET /api/search?q=...&k=4 ----------
+app.MapGet("/api/search", async (string q, int? k, RagStore rag, CancellationToken ct) =>
+{
+    if (string.IsNullOrWhiteSpace(q))
+        return Results.BadRequest("Пустой запрос");
+
+    return Results.Ok(await rag.SearchAsync(q, Math.Clamp(k ?? 4, 1, 10), ct));
 });
 
 app.Run();
